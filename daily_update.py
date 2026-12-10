@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""daily_update.py: 每天 15:30 跑一次, 更新全市场 K 线缓存
+r"""daily_update.py: 每天 15:30 跑一次, 更新全市场 K 线缓存
 
 用法:
     python daily_update.py                  # 跑全市场
@@ -18,27 +18,28 @@
 import sys
 import time
 import argparse
-import pandas as pd
 from pathlib import Path
 from datetime import datetime
 
 # 让 daily_update.py 可被项目外调用
-SKILLS_DIR = Path(__file__).parent / "skills"
-sys.path.insert(0, str(Path(__file__).parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from skills.01-infra.astock-data-source.main import get_realtime_all, get_kline, SOURCE_FAIL_COUNT
-from skills.01-infra.astock-cache.main import kline_save, kline_stats
+from skills import load_skill
+
+_data_source = load_skill("01-infra/astock-data-source")
+_cache = load_skill("01-infra/astock-cache")
+get_realtime_all = _data_source.get_realtime_all
+get_kline = _data_source.get_kline
+kline_save = _cache.kline_save
+kline_stats = _cache.kline_stats
 
 
 def get_all_codes():
     """拿全市场股票代码"""
     print("📡 拉取全市场代码列表...")
-    df = get_realtime_all()
-    if df is None or df.empty:
-        print("❌ 拉取失败, 检查数据源")
-        return []
-    code_col = "代码" if "代码" in df.columns else df.columns[0]
-    codes = df[code_col].astype(str).str.zfill(6).tolist()
+    df = get_realtime_all(max_pages=None)
+    _data_source.require_complete_market(df)
+    codes = list(dict.fromkeys(_data_source.normalize_code(c) for c in df["code"]))
     print(f"✅ 拿到 {len(codes)} 只股票")
     return codes
 
@@ -48,8 +49,7 @@ def update_one(code, days=60):
     try:
         df = get_kline(code, days=days)
         if df is not None and not df.empty:
-            kline_save(code, df, days=days)
-            return True
+            return kline_save(code, df, days=days)
     except Exception as e:
         print(f"  ⚠️ {code}: {e}", file=sys.stderr)
     return False
@@ -70,7 +70,10 @@ def main():
     if args.codes:
         codes = [c.strip().zfill(6) for c in args.codes.split(",")]
     else:
-        codes = get_all_codes()
+        try:
+            codes = get_all_codes()
+        except (RuntimeError, ValueError) as exc:
+            parser.exit(1, f"❌ {exc}\n")
 
     if not codes:
         print("❌ 没有股票代码, 退出")
@@ -102,4 +105,7 @@ def main():
 
 
 if __name__ == "__main__":
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     main()

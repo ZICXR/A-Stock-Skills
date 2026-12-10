@@ -61,7 +61,7 @@
 
 | Skill | 适用场景 | 怎么用 |
 |-------|---------|--------|
-| [screener](./skills/05-quant/screener/) | 想从全市场 5000 只里筛出"PE<20、ROE>15、站上 20 日均线"的股票 | `screen --where "pe<20 and roe>15"` |
+| [screener](./skills/05-quant/screener/) | 从全市场筛选正 PE、PB、市值与技术信号；暂不提供 ROE/PS | `screen --where "0<pe<20 and pb<2" --signals above_ma20` |
 
 ### 📝 Layer 6: 报告层 (1)
 

@@ -50,6 +50,7 @@ reports/
 # Environment
 .env
 .env.local
+.claude/settings.local.json
 
 # 测试报告
 .coverage

@@ -4,10 +4,15 @@
 
 import sys
 import argparse
+import json
 import pandas as pd
 import numpy as np
 from typing import Dict
-from datetime import datetime, timedelta
+from pathlib import Path
+from decimal import Decimal, ROUND_HALF_UP
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+from skills import load_skill
 
 
 def _add_ma(df, periods=(5, 10, 20, 60), col="close"):
@@ -44,6 +49,8 @@ def _add_rsi(df, periods=(6, 12, 24)):
         avg_l = loss.rolling(p).mean()
         rs = avg_g / avg_l.replace(0, np.nan)
         df[f"RSI{p}"] = 100 - (100 / (1 + rs))
+        df.loc[(avg_l == 0) & (avg_g > 0), f"RSI{p}"] = 100
+        df.loc[(avg_l == 0) & (avg_g == 0), f"RSI{p}"] = 50
     return df
 
 
@@ -56,25 +63,91 @@ def _add_boll(df, n=20, k=2):
 
 
 def get_kline(code: str, days: int = 120, adjust: str = "qfq") -> pd.DataFrame:
-    """获取K线"""
+    """从统一数据源取 K 线，成交量单位为股。"""
     try:
-        import akshare as ak
-        end = datetime.now().strftime("%Y%m%d")
-        start = (datetime.now() - timedelta(days=days * 2)).strftime("%Y%m%d")
-        df = ak.stock_zh_a_hist(
-            symbol=str(code).zfill(6), period="daily",
-            start_date=start, end_date=end, adjust=adjust
-        )
+        return load_skill("01-infra/astock-data-source").get_kline(code, days, adjust)
     except Exception as e:
         print(f"获取K线失败: {e}", file=sys.stderr)
         return pd.DataFrame()
-    if df.empty:
-        return df
-    rm = {"日期": "date", "开盘": "open", "最高": "high",
-          "最低": "low", "收盘": "close", "成交量": "volume"}
-    df = df.rename(columns={k: v for k, v in rm.items() if k in df.columns})
-    df.columns = [c.lower() for c in df.columns]
-    return df.tail(days).reset_index(drop=True)
+
+
+SUPPORTED_SIGNALS = {
+    "ma_cross", "macd_golden", "macd_death", "above_ma20", "above_ma60",
+    "volume_break", "volume_shrink", "rsi_oversold", "rsi_overbought",
+    "kdj_golden", "new_high_60", "limit_up",
+}
+
+
+def check_signal_for_code(code: str, signal: str, df=None, name: str = "") -> bool:
+    """判断最近一根 K 线的信号；可复用调用方的缓存，缺数据时不匹配。"""
+    if signal not in SUPPORTED_SIGNALS:
+        raise ValueError(f"不支持的技术信号: {signal}")
+    if df is None:
+        df = get_kline(code, days=120)
+    required = {"close"}
+    if signal in {"volume_break", "volume_shrink"}:
+        required.add("volume")
+    if signal in {"kdj_golden", "new_high_60"}:
+        required.update(("high", "low"))
+    if df is None or df.empty or not required.issubset(df.columns):
+        return False
+    df = df.copy()
+    if "date" in df:
+        df = df.sort_values("date")
+    for col in required:
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+    if df[list(required)].isna().any().any():
+        return False
+    close = df["close"]
+    if signal.startswith("above_ma"):
+        period = int(signal[len("above_ma"):])
+        return len(df) >= period and bool(close.iloc[-1] > close.tail(period).mean())
+    if signal == "ma_cross":
+        if len(df) < 21:
+            return False
+        fast, slow = close.rolling(5).mean(), close.rolling(20).mean()
+        return bool(fast.iloc[-1] > slow.iloc[-1] and fast.iloc[-2] <= slow.iloc[-2])
+    if signal in {"macd_golden", "macd_death"}:
+        if len(df) < 35:
+            return False
+        macd = _add_macd(df)
+        diff = macd["DIF"] - macd["DEA"]
+        if signal == "macd_golden":
+            return bool(diff.iloc[-1] > 0 and diff.iloc[-2] <= 0)
+        return bool(diff.iloc[-1] < 0 and diff.iloc[-2] >= 0)
+    if signal in {"volume_break", "volume_shrink"}:
+        if len(df) < 6:
+            return False
+        baseline = df["volume"].iloc[-6:-1].mean()
+        if baseline <= 0:
+            return False
+        ratio = df["volume"].iloc[-1] / baseline
+        return bool(ratio > 2 if signal == "volume_break" else ratio < 0.5)
+    if signal.startswith("rsi_"):
+        if len(df) < 7:
+            return False
+        rsi = _add_rsi(df, periods=(6,))["RSI6"].iloc[-1]
+        return bool(rsi < 20 if signal == "rsi_oversold" else rsi > 80)
+    if signal == "kdj_golden":
+        if len(df) < 10:
+            return False
+        kdj = _add_kdj(df)
+        diff = kdj["K"] - kdj["D"]
+        return bool(diff.iloc[-1] > 0 and diff.iloc[-2] <= 0)
+    if signal == "new_high_60":
+        return len(df) >= 61 and bool(close.iloc[-1] > df["high"].iloc[-61:-1].max())
+    if signal == "limit_up":
+        if len(df) < 2 or close.iloc[-2] <= 0:
+            return False
+        code = load_skill("01-infra/astock-data-source").normalize_code(code)
+        rate = "0.30" if code.startswith(("4", "8", "92")) else (
+            "0.20" if code.startswith(("30", "68")) else "0.05" if "ST" in name.upper() else "0.10"
+        )
+        limit = (Decimal(str(close.iloc[-2])) * (1 + Decimal(rate))).quantize(
+            Decimal("0.01"), rounding=ROUND_HALF_UP
+        )
+        return Decimal(str(close.iloc[-1])) == limit
+    return False
 
 
 def detect_patterns(df: pd.DataFrame) -> list:
@@ -273,7 +346,6 @@ def main():
 
     elif args.cmd == "full":
         r = full_technical_analysis(args.code, args.days)
-        import json
         print(json.dumps(r, ensure_ascii=False, indent=2, default=str))
 
     elif args.cmd == "trend":
@@ -308,4 +380,7 @@ def main():
 
 
 if __name__ == "__main__":
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     main()

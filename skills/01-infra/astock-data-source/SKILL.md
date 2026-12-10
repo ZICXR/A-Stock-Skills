@@ -1,115 +1,54 @@
 ---
 name: astock-data-source
-description: A 股多源数据源统一管理 (v2.0 - 多源 fallback)。当用户需要获取股票行情/K线/财务数据/新闻/公告/资金流等任何 A 股数据,或需要稳定的 API 封装 (含自动重试/限流/降级/缓存) 时,Claude 应优先使用此 Skill。这是其他所有 Skill 的基础数据源。**v2.0 已修复住宅 IP 数据源问题**。
+description: 获取 A 股单股行情、分页全市场行情、日 K 线、指数、股票基本信息和新闻。供其他 A 股分析技能调用；单股行情依次尝试腾讯、新浪、东方财富，K 线使用腾讯和 akshare 备用源。
 ---
 
-# A 股多源数据源管理 Skill (v2.0)
+# A 股数据源
 
-## 何时使用
+## 命令行
 
-- 用户需要获取股票数据
-- 用户需要稳定的 API 封装
-- 用户在住宅网络环境下使用
-- 任何需要 A 股数据的 Skill
-
-## ⚠️ 重要更新 (v2.0)
-
-**修复了住宅 IP 数据源被封问题**:
-
-| 优先级 | 数据源 | 实测可用 | 备注 |
-|--------|--------|----------|------|
-| 1️⃣ | **ifzq gtimg** (腾讯) | ✅ 90%+ | **住宅 IP 首选** |
-| 2️⃣ | 新浪 hq.sinajs.cn | ✅ 80%+ | 全市场列表也用这个 |
-| 3️⃣ | 东财 push2.eastmoney | ❌ 30% | 经常被封, 仅作备用 |
-| 4️⃣ | akshare | ✅ 85% | 聚合源, fallback |
-
-**自动 fallback 机制**:
-- 每个数据源连续失败 3 次自动跳过
-- 支持多源切换, 不再硬抛"所有数据源失败"
-- 修复了 Windows GBK 编码问题
-- 修复了 akshare 内部代理问题
-
-## 🏃 快速验证 (网络环境测试)
+在本 Skill 目录运行，或传入 main.py 的绝对路径：
 
 ```bash
-# 测试你的网络环境
+python main.py get-realtime --code 000001
+python main.py get-realtime-all
+python main.py get-realtime-all --max-pages 1  # 限页诊断，会标记为不完整
+python main.py get-kline --code 920000 --days 60
 python main.py healthcheck
-
-# 输出示例:
-# === 数据源健康检查 ===
-#   ✅ ifzq_gtimg
-#   ✅ sina_hq
-#   ❌ eastmoney_push2 (被风控, 已自动跳过)
-#   ✅ sina 全市场: 5028 只
-```
-
-## 提供能力
-
-### 行情
-- `get-realtime --code X` - 单股实时 (多源)
-- `get-realtime-all` - 全 A 股实时 (用新浪)
-- `get-kline --code X --days N` - K 线 (用 ifzq)
-
-### 指数
-- `get-index-realtime` - 主要指数
-- `get-index-kline --symbol X` - 指数 K 线
-
-### 其他
-- `get-stock-info --code X` - 股票信息
-- `get-news --code X` - 个股新闻
-- `healthcheck` - 数据源健康检查
-
-## 使用方式
-
-### 命令行 (新规范)
-
-```bash
-# ✅ 正确: 用 --code 命名参数
-python main.py get-realtime --code 601991
-python main.py get-kline --code 601991 --days 60
-
-# ✅ 正确: --list 列出方法
 python main.py --list
-
-# ❌ 旧版 (已废弃): 位置参数
-python main.py get-realtime 601991
 ```
 
-### Python API
+`healthcheck` 只有在全市场行数与总数一致时显示全市场成功。
+全市场按 symbol 升序每页 100 条请求，页间间隔 1 秒；单页最多尝试两次，HTTP 456 立即停止该次分页。
+接口失败或限页时保留已获取的数据，调用方必须检查 `df.attrs["complete"]`。
+
+## Python API
+
+从仓库根目录运行（外部脚本需先将仓库根目录加入 sys.path）：
 
 ```python
-from skills.01-infra.astock-data-source.main import (
-    get_realtime, get_realtime_all, get_kline
-)
+from skills import load_skill
 
-# 单股 (自动多源 fallback)
-quote = get_realtime("601991")
-
-# 全 A 股
-all_stocks = get_realtime_all()
-
-# K 线
-df = get_kline("601991", days=60)
+ds = load_skill("01-infra/astock-data-source")
+quote = ds.get_realtime("000001")
+stocks = ds.get_realtime_all()  # 默认完整分页
+ds.require_complete_market(stocks)  # 全市场任务必须核对；缺页抛 RuntimeError
+kline = ds.get_kline("920000", days=60)
 ```
 
-## 故障速查
+支持六位代码及 `sh/sz/bj` 前缀。北交所 `92/4/8` 开头代码路由到 bj；沪市 900 开头 B 股仍路由到 sh。
 
-| 现象 | 原因 | 解决 |
-|------|------|------|
-| `ProxyError: 7890` | 代理挡住外网 | 切到 ifzq/sina |
-| `RemoteDisconnected` | 东财被封 | 等待 3 次后自动切 |
-| `UnicodeEncodeError` (Win) | GBK 编码 | 已自动修复 |
-| `所有数据源失败` | 网络隔离 | 运行 healthcheck 检查 |
+## 输出约定
 
-## 依赖
+- `volume` 统一为股；`amount` 为元。
+- 全市场 `total_mv/circ_mv` 为万元，`total_mv_yi/circ_mv_yi` 为亿元。
+- 全市场 `pe` 来自新浪 `per`，`change` 来自 `pricechange`。
+- 单股接口仅返回该源实际提供的字段，不用零填充缺失的市值、PE 或成交额。
+- `df.attrs` 含 `complete`、`expected_count`、`pages`、`incomplete_reason`。
+- 当前单股首选源使用腾讯最新一根日 K 线，可能晚于实时盘口；需要时间敏感行情时应核对数据时间。
 
-```
-requests>=2.28.0
-akshare>=1.12.0
-pandas>=1.5.0
-```
+模块导入不修改 requests 或标准输出流。所有请求默认保留 TLS 证书校验，遵循调用环境的代理和 CA 配置。
+代理问题应通过 `HTTP_PROXY/HTTPS_PROXY/NO_PROXY` 配置，证书链问题可通过 `REQUESTS_CA_BUNDLE` 配置可信 CA。
 
-## 实测状态
-
-- **2026-06-21**: 住宅 IP 验证通过, ifzq + sina 稳定可用
-- **2026-05-03**: 旧版在住宅 IP 100% 失败 (已修复)
+更多字段与失败行为见 [API.md](references/API.md)，可运行示例见 [EXAMPLES.md](references/EXAMPLES.md)。
+数据源可用性依赖网络及服务状态，不承诺固定成功率。

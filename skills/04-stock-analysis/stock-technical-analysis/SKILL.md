@@ -47,9 +47,10 @@ python main.py full 000001 --days 120                   # 综合分析
 ## Python API
 
 ```python
-from skills.04-stock-analysis.stock-technical-analysis.main import full_technical_analysis
+from skills import load_skill
+technical = load_skill("04-stock-analysis/stock-technical-analysis")
 
-result = full_technical_analysis("000001", days=120)
+result = technical.full_technical_analysis("000001", days=120)
 # {
 #   'patterns': [{'date': ..., 'pattern': '锤子线', 'signal': '看涨'}],
 #   'trend': {'trend': '上涨', 'score': 4, 'signals': [...]},
@@ -60,6 +61,10 @@ result = full_technical_analysis("000001", days=120)
 ```
 
 ## 买卖信号生成规则
+
+筛选器可调用 `check_signal_for_code(code, signal, df=None, name="")` 判断最近一根 K 线的信号。
+可传入统一数据源或缓存的 K 线复用数据；成交量单位为股。支持的信号及定义见
+[screener](../../05-quant/screener/SKILL.md)。K 线不足时返回 False，未知信号抛 ValueError。
 
 **买入信号** (满足>=2个且多于卖出):
 - 均线多头排列
