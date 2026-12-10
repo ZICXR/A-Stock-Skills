@@ -6,46 +6,41 @@ v3 改进:
 - 通过 astock-data-source 拉数据 (多源 fallback)
 - K线优先读 parquet 缓存 (5 秒 vs 30 分钟)
 - 断点续传 (崩了下次继续)
-- Python 表达式: --where "pe<20 and roe>15"
+- Python 表达式: --where "0<pe<20 and pb<2"
 - 友好错误信息
 """
 
-import os
 import sys
 import json
-import time
 import argparse
-import warnings
+import ast
 from pathlib import Path
 from typing import Dict, List
-from datetime import datetime
-
-warnings.filterwarnings("ignore")
 
 # 接入 astock-data-source (v2.0)
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from skills.01-infra.astock-data-source.main import (
-    get_realtime, get_realtime_all, get_kline
-)
-from skills.01-infra.astock-cache.main import kline_get_or_fetch, kline_stats
+sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+from skills import load_skill
+
+_data_source = load_skill("01-infra/astock-data-source")
+_cache = load_skill("01-infra/astock-cache")
+get_realtime_all = _data_source.get_realtime_all
+get_kline = _data_source.get_kline
+kline_get_or_fetch = _cache.kline_get_or_fetch
+kline_stats = _cache.kline_stats
+MARKET_CACHE_KEY = "screener:complete-market:v1"
 
 # 断点续传
 PROGRESS_FILE = Path("./screener_progress.json")
 
 
 # ============================================================
-# 内置策略模板 (精简到 4 个)
+# 内置策略模板；growth 依赖行情中没有的 ROE，暂不提供。
 # ============================================================
 BUILTIN_STRATEGIES = {
     "value": {
         "name": "价值低估",
-        "where": "pe<20 and pb<2 and total_mv>50",
+        "where": "pe>0 and pe<20 and pb<2 and total_mv>50",
         "sort": "pe",
-    },
-    "growth": {
-        "name": "成长",
-        "where": "roe>15 and pe>10 and pe<50",
-        "sort": "roe",
     },
     "small_cap": {
         "name": "小市值",
@@ -65,36 +60,27 @@ BUILTIN_STRATEGIES = {
 # ============================================================
 def get_stock_metrics(codes: List[str] = None) -> 'pd.DataFrame':
     """通过 astock-data-source 拉全市场行情"""
-    import pandas as pd
-    print("📡 拉取全市场行情 (走 astock-data-source 多源 fallback)...")
-    try:
-        df = get_realtime_all()
-    except Exception as e:
-        print(f"❌ 数据源失败: {e}")
-        print("💡 提示: 跑 python skills/01-infra/astock-data-source/main.py healthcheck 检查")
-        return pd.DataFrame()
-    if df is None or df.empty:
-        print("❌ 拿到空数据")
-        return pd.DataFrame()
-
-    # 标准化字段 (astock-data-source 已统一)
-    rename_map = {
-        "代码": "code", "名称": "name", "最新价": "price",
-        "涨跌幅": "pct_change", "涨跌额": "change",
-        "成交量": "volume", "成交额": "amount", "换手率": "turnover",
-        "市盈率-动态": "pe", "市净率": "pb", "市销率": "ps",
-        "总市值": "total_mv", "流通市值": "circ_mv",
-    }
-    df = df.rename(columns={k: v for k, v in rename_map.items() if k in df.columns})
+    print("📡 获取全市场行情 (新浪分页，完整数据缓存 300 秒)...")
+    df = _cache.cache_get(MARKET_CACHE_KEY)
+    if df is None or not df.attrs.get("complete"):
+        df = get_realtime_all(max_pages=None)
+        _data_source.require_complete_market(df)
+        _cache.cache_set(MARKET_CACHE_KEY, df, ttl=300)
+    _data_source.require_complete_market(df)
+    df = df.copy()
+    # 筛选表达式沿用 total_mv/circ_mv，但统一以亿元比较。
+    df["total_mv"] = df["total_mv_yi"]
+    df["circ_mv"] = df["circ_mv_yi"]
 
     # 过滤 ST
     if "name" in df.columns:
-        df = df[~df["name"].astype(str).str.contains("ST", na=False)]
+        df = df[~df["name"].astype(str).str.contains("ST", case=False, na=False)].copy()
 
     if "code" in df.columns:
         df["code"] = df["code"].astype(str).str.zfill(6)
         if codes:
-            df = df[df["code"].isin(codes)]
+            codes = [_data_source.normalize_code(code) for code in codes]
+            df = df[df["code"].isin(codes)].copy()
 
     return df
 
@@ -173,37 +159,41 @@ def _save_progress(progress: Dict):
 # ============================================================
 ALLOWED_FIELDS = {
     "code", "name", "price", "pct_change", "change",
-    "volume", "amount", "turnover", "pe", "pb", "ps",
+    "volume", "amount", "turnover", "pe", "pb",
     "total_mv", "circ_mv", "change_5d", "change_20d",
 }
 
 
-def safe_eval_condition(row, expr: str) -> bool:
-    """安全求值 Python 表达式 (限制字段)"""
-    import pandas as pd
-    # 提取字段
-    import re
-    used_fields = re.findall(r'\b([a-z_][a-z0-9_]*)\b', expr)
-    used_fields = [f for f in used_fields if f in ALLOWED_FIELDS]
-
-    # 准备上下文
-    ctx = {}
-    for f in used_fields:
-        v = row.get(f)
-        if v is None or (isinstance(v, float) and pd.isna(v)):
-            return False
-        try:
-            ctx[f] = float(v)
-        except (TypeError, ValueError):
-            ctx[f] = 0
-    ctx["True"] = True
-    ctx["False"] = False
-    ctx["None"] = None
-
-    # 求值 (限制: 不允许 import/函数调用)
+def compile_condition(expr: str):
+    """仅接受字段、常量、比较、算术和布尔运算，错误显式报告。"""
     try:
-        return bool(eval(expr, {"__builtins__": {}}, ctx))
-    except Exception:
+        tree = ast.parse(expr, mode="eval")
+    except SyntaxError as exc:
+        raise ValueError(f"条件语法错误: {expr}；范围请写 10<pe<30") from exc
+    allowed = (ast.Expression, ast.BoolOp, ast.And, ast.Or, ast.UnaryOp, ast.Not,
+               ast.USub, ast.UAdd, ast.Compare, ast.Eq, ast.NotEq, ast.Lt, ast.LtE,
+               ast.Gt, ast.GtE, ast.In, ast.NotIn, ast.Name, ast.Load, ast.Constant,
+               ast.List, ast.Tuple, ast.BinOp, ast.Add, ast.Sub, ast.Mult, ast.Div, ast.Mod)
+    for node in ast.walk(tree):
+        if not isinstance(node, allowed):
+            raise ValueError("条件只支持字段比较、算术和 and/or/not，不支持函数或属性访问")
+    fields = {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}
+    unknown = fields - ALLOWED_FIELDS
+    if unknown:
+        raise ValueError(f"不支持的字段: {', '.join(sorted(unknown))}；当前行情不提供 ROE/PS")
+    return compile(tree, "<screen-condition>", "eval"), fields
+
+
+def safe_eval_condition(row, expr: str, compiled=None) -> bool:
+    """在已校验的表达式中求值；缺失数值不匹配。"""
+    import pandas as pd
+    code, fields = compiled if compiled is not None else compile_condition(expr)
+    ctx = {field: row.get(field) for field in fields}
+    if any(pd.isna(value) for value in ctx.values()):
+        return False
+    try:
+        return bool(eval(code, {"__builtins__": {}}, ctx))
+    except (TypeError, ValueError, ZeroDivisionError):
         return False
 
 
@@ -216,19 +206,30 @@ def screen(where: str = None, signals: List[str] = None,
     """统一筛选入口
 
     Args:
-        where: Python 表达式, 如 "pe<20 and roe>15"
+        where: Python 表达式, 如 "0<pe<20 and pb<2"
         signals: 内置信号列表
         sort: 排序字段
         top_n: 返回前 N 只
     """
-    import pandas as pd
-
+    compiled = compile_condition(where) if where else None
+    fields = set(compiled[1]) if compiled else set()
+    if sort:
+        if sort not in ALLOWED_FIELDS:
+            raise ValueError(f"不支持的排序字段: {sort}")
+        fields.add(sort)
+    technical = None
+    if signals:
+        technical = load_skill("04-stock-analysis/stock-technical-analysis")
+        signals = list(dict.fromkeys(s.strip() for s in signals))
+        unknown = set(signals) - technical.SUPPORTED_SIGNALS
+        if unknown:
+            raise ValueError(f"不支持的技术信号: {', '.join(sorted(unknown))}")
     df = get_stock_metrics(scope)
     if df.empty:
         return df
 
     # 计算 N 日涨幅
-    if "change_5d" not in df.columns and (where and "change_5d" in where) or (where and "change_20d" in where):
+    if (fields & {"change_5d", "change_20d"}) - set(df.columns):
         codes = df["code"].tolist() if "code" in df.columns else []
         change = calc_change_metrics(codes, days=kline_days)
         if "change_5d" in change:
@@ -237,18 +238,23 @@ def screen(where: str = None, signals: List[str] = None,
             df["change_20d"] = df["code"].map(change["change_20d"])
 
     # 应用 where
+    missing = fields - set(df.columns)
+    if missing:
+        raise ValueError(f"数据源缺少字段: {', '.join(sorted(missing))}")
     if where:
-        mask = df.apply(lambda r: safe_eval_condition(r, where), axis=1)
+        mask = df.apply(lambda r: safe_eval_condition(r, where, compiled), axis=1)
         df = df[mask].copy()
 
     # 应用 signals
     if signals:
-        from skills.04-stock-analysis.stock-technical-analysis.main import check_signal_for_code
         if "code" in df.columns:
-            scope_codes = df["code"].tolist()[:500]
+            scope_codes = df["code"].tolist()
             triggered_map = {}
             for code in scope_codes:
-                trig = [s for s in signals if check_signal_for_code(code, s)]
+                kline = kline_get_or_fetch(code, _fetch_kline_via_ds, days=max(kline_days, 120))
+                trig = [s for s in signals if technical.check_signal_for_code(
+                    code, s, df=kline, name=df.loc[df["code"] == code, "name"].iloc[0]
+                )]
                 triggered_map[code] = trig
             mask = df["code"].apply(
                 lambda c: len(triggered_map.get(c, [])) == len(signals)
@@ -279,13 +285,13 @@ def main():
 示例:
   # 简单条件 (Python 表达式)
   python main.py screen --where "pe<20"
-  python main.py screen --where "pe<20 and roe>15 and total_mv<200"
+  python main.py screen --where "0<pe<20 and pb<2 and total_mv<200"
 
   # 排序 + Top N
   python main.py screen --where "pct_change>5" --sort change_5d --top 20
 
   # 范围
-  python main.py screen --where "pe between 10,30" --sort pe
+  python main.py screen --where "10<pe<30" --sort pe
 
   # 用内置策略
   python main.py screen --strategy value
@@ -301,9 +307,9 @@ def main():
     sub = parser.add_subparsers(dest="cmd")
 
     p = sub.add_parser("screen", help="筛选")
-    p.add_argument("--where", help='Python 表达式, 如 "pe<20 and roe>15"')
+    p.add_argument("--where", help='Python 表达式，如 "0<pe<20 and pb<2"；市值单位亿元')
     p.add_argument("--signals", help="内置信号, 逗号分隔")
-    p.add_argument("--strategy", help="策略名 (value/growth/small_cap/momentum)")
+    p.add_argument("--strategy", help="策略名 (value/small_cap/momentum；growth 暂不支持)")
     p.add_argument("--sort", help="排序字段 (pe/change_5d/total_mv ...)")
     p.add_argument("--top", type=int, default=30, help="返回前 N 只")
     p.add_argument("--codes", help="限定股票池, 逗号分隔")
@@ -331,9 +337,8 @@ def main():
     elif args.cmd == "screen":
         if args.strategy:
             if args.strategy not in BUILTIN_STRATEGIES:
-                print(f"未知策略: {args.strategy}")
-                print("可用: " + ", ".join(BUILTIN_STRATEGIES.keys()))
-                return
+                parser.error("growth 暂不可用：当前行情源不提供 ROE" if args.strategy == "growth"
+                             else f"未知策略: {args.strategy}")
             s = BUILTIN_STRATEGIES[args.strategy]
             where = args.where or s.get("where")
             sort = args.sort or s.get("sort")
@@ -350,8 +355,11 @@ def main():
         if args.codes:
             codes = [c.strip().zfill(6) for c in args.codes.split(",")]
 
-        r = screen(where=where, signals=args.signals.split(",") if args.signals else None,
-                  sort=sort, top_n=args.top, scope=codes, kline_days=args.kline_days)
+        try:
+            r = screen(where=where, signals=args.signals.split(",") if args.signals else None,
+                       sort=sort, top_n=args.top, scope=codes, kline_days=args.kline_days)
+        except (ValueError, RuntimeError) as exc:
+            parser.error(str(exc))
         if r.empty:
             print("❌ 无符合条件")
         else:
@@ -380,4 +388,7 @@ def pd_option():
 
 
 if __name__ == "__main__":
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     main()

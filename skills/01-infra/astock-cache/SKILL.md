@@ -42,8 +42,9 @@ python main.py kline-stats
 ## screener 集成示例
 
 ```python
-from skills.01-infra.astock-cache.main import kline_get_or_fetch
-from skills.01-infra.astock-data-source.main import get_kline
+from skills import load_skill
+kline_get_or_fetch = load_skill("01-infra/astock-cache").kline_get_or_fetch
+get_kline = load_skill("01-infra/astock-data-source").get_kline
 
 def smart_kline(code, days=60):
     """优先读缓存, 缓存没有才拉网络"""

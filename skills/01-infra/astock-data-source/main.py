@@ -17,15 +17,7 @@ astock-data-source: A股多源数据源统一管理 (v2.0 - 多源fallback)
 [实测 2026-06-21]: 住宅 IP + 代理场景下, ifzq gtimg 最稳定
 """
 
-# 修复 Windows GBK 编码问题
 import sys
-import io
-if sys.platform == "win32":
-    try:
-        sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8', errors='replace')
-        sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding='utf-8', errors='replace')
-    except Exception:
-        pass
 
 import os
 import json
@@ -56,31 +48,20 @@ SOURCE_RELIABILITY = {
 SOURCE_FAIL_COUNT = {k: 0 for k in SOURCE_RELIABILITY}
 MAX_FAILS_BEFORE_SWITCH = 3
 
-# 修复 akshare 内部 requests 代理问题
-def _patch_akshare_proxy():
-    """Monkey patch akshare 内部 requests, 关闭代理"""
-    try:
-        import requests
-        original_get = requests.get
-        original_post = requests.post
-
-        def patched_get(url, **kwargs):
-            kwargs["proxies"] = {"http": None, "https": None}
-            kwargs["verify"] = False
-            return original_get(url, **kwargs)
-
-        def patched_post(url, **kwargs):
-            kwargs["proxies"] = {"http": None, "https": None}
-            kwargs["verify"] = False
-            return original_post(url, **kwargs)
-
-        requests.get = patched_get
-        requests.post = patched_post
-    except Exception as e:
-        logger.warning(f"无法 patch requests: {e}")
+def normalize_code(code: str) -> str:
+    code = str(code).strip().lower()
+    if code.startswith(("sh", "sz", "bj")):
+        code = code[2:]
+    if not code.isdigit() or len(code) > 6:
+        raise ValueError(f"无效股票代码: {code}")
+    return code.zfill(6)
 
 
-_patch_akshare_proxy()
+def market_for_code(code: str) -> str:
+    code = normalize_code(code)
+    if code.startswith(("92", "4", "8")):
+        return "bj"
+    return "sh" if code.startswith(("6", "900")) else "sz"
 
 
 # ============================================================
@@ -90,9 +71,9 @@ def _get_quote_ifzq(code: str) -> Optional[Dict]:
     """腾讯 ifzq gtimg - 最稳定的源"""
     try:
         import requests
-        market = "sh" if str(code).startswith(("60", "68", "9")) else "sz"
-        url = f"http://ifzq.gtimg.cn/appstock/app/fqkline/get?param={market}{code},day,,,60,qfq"
-        resp = requests.get(url, timeout=5, proxies={"http": None, "https": None})
+        market = market_for_code(code)
+        url = f"https://ifzq.gtimg.cn/appstock/app/fqkline/get?param={market}{code},day,,,60,qfq"
+        resp = requests.get(url, timeout=5)
         resp.raise_for_status()
         data = resp.json()
         if data.get("code") == 0:
@@ -109,7 +90,7 @@ def _get_quote_ifzq(code: str) -> Optional[Dict]:
                     "low": float(last[4]),
                     "close": float(last[2]),
                     "pre_close": float(prev[2]),
-                    "volume": float(last[5]),
+                    "volume": float(last[5]) * 100,  # 手 -> 股
                     "pct_change": (float(last[2]) - float(prev[2])) / float(prev[2]) * 100,
                 }
     except Exception as e:
@@ -121,9 +102,10 @@ def _get_quote_sina(code: str) -> Optional[Dict]:
     """新浪 hq.sinajs.cn"""
     try:
         import requests
-        market = "sh" if str(code).startswith(("60", "68", "9")) else "sz"
+        market = market_for_code(code)
         url = f"https://hq.sinajs.cn/list={market}{code}"
-        resp = requests.get(url, timeout=5, proxies={"http": None, "https": None})
+        resp = requests.get(url, timeout=5,
+                            headers={"Referer": "https://finance.sina.com.cn/"})
         resp.raise_for_status()
         text = resp.text
         # 解析: var hq_str_sh601991="大秦铁路,27.90,27.20,..."
@@ -153,14 +135,13 @@ def _get_quote_eastmoney(code: str) -> Optional[Dict]:
     """东财 push2 (经常被封, 仅作备用)"""
     try:
         import requests
-        secid = f"1.{code}" if str(code).startswith(("60", "68", "9")) else f"0.{code}"
+        secid = f"{1 if market_for_code(code) == 'sh' else 0}.{code}"
         url = "https://push2.eastmoney.com/api/qt/stock/get"
         params = {
             "secid": secid,
             "fields": "f43,f44,f45,f46,f47,f48,f57,f58,f60,f170,f171",
         }
-        resp = requests.get(url, params=params, timeout=5,
-                            proxies={"http": None, "https": None})
+        resp = requests.get(url, params=params, timeout=5)
         resp.raise_for_status()
         d = resp.json().get("data")
         if not d:
@@ -172,7 +153,7 @@ def _get_quote_eastmoney(code: str) -> Optional[Dict]:
             "high": d.get("f44", 0) / 100,
             "low": d.get("f45", 0) / 100,
             "open": d.get("f46", 0) / 100,
-            "volume": d.get("f47", 0),
+            "volume": d.get("f47", 0) * 100,  # 手 -> 股
             "amount": d.get("f48", 0),
             "pre_close": d.get("f60", 0) / 100,
             "pct_change": d.get("f170", 0) / 100,
@@ -193,7 +174,7 @@ SOURCE_FUNCS = [
 
 def get_realtime_quote(code: str) -> Dict:
     """获取单只股票实时行情 - 多源 fallback"""
-    code = str(code).zfill(6)
+    code = normalize_code(code)
 
     # 按优先级尝试各数据源
     for source_name, func in SOURCE_FUNCS:
@@ -202,7 +183,7 @@ def get_realtime_quote(code: str) -> Dict:
             if result:
                 result["source"] = source_name
                 SOURCE_FAIL_COUNT[source_name] = 0  # 重置失败计数
-                return result
+                return standardize_quote(result)
             else:
                 SOURCE_FAIL_COUNT[source_name] += 1
         except Exception as e:
@@ -216,64 +197,124 @@ def get_realtime_quote(code: str) -> Dict:
     raise RuntimeError(f"所有数据源均失败获取 {code}, 请检查网络")
 
 
-def get_realtime_all() -> pd.DataFrame:
-    """获取全 A 股实时行情 (用新浪 Market Center, 已知稳定)"""
+def _get_realtime_all_sina(max_pages: Optional[int] = None) -> pd.DataFrame:
+    """按代码顺序分页；返回部分数据时通过 attrs 明确标记。"""
+    import requests
+    if max_pages is not None and (not isinstance(max_pages, int) or max_pages < 1):
+        raise ValueError("max_pages 必须为正整数或 None")
+    base = "https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/Market_Center."
+    expected = None
     try:
-        import requests
-        url = "https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/Market_Center.getHQNodeData"
-        params = {"node": "hs_a", "sort": "changepercent", "asc": 0, "num": 5000}
-        resp = requests.get(url, params=params, timeout=30,
-                            proxies={"http": None, "https": None})
+        resp = requests.get(base + "getHQNodeStockCount", params={"node": "hs_a"}, timeout=10)
         resp.raise_for_status()
-        data = resp.json()
-        if not data:
-            return pd.DataFrame()
-        df = pd.DataFrame(data)
-        # 标准化列名
-        col_map = {
-            "code": "code", "name": "name", "open": "open", "high": "high",
-            "low": "low", "trade": "price", "settlement": "pre_close",
-            "volume": "volume", "amount": "amount", "changepercent": "pct_change",
-            "mktcap": "total_mv", "nmc": "circ_mv", "turnoverratio": "turnover", "pe": "pe",
-        }
-        df = df.rename(columns={k: v for k, v in col_map.items() if k in df.columns})
-        # 数值类型
-        for col in ["price", "open", "high", "low", "pre_close", "pct_change", "turnover", "pe"]:
-            if col in df.columns:
-                df[col] = pd.to_numeric(df[col], errors="coerce")
-        # 单位转换: amount 元 -> 亿
-        if "amount" in df.columns:
-            df["amount_yi"] = df["amount"] / 1e8
-        if "total_mv" in df.columns:
-            df["total_mv_yi"] = df["total_mv"] / 1e8
-        if "circ_mv" in df.columns:
-            df["circ_mv_yi"] = df["circ_mv"] / 1e8
-        return df
-    except Exception as e:
-        raise RuntimeError(f"新浪全市场接口失败: {e}")
+        expected = int(resp.json())
+        if expected <= 0:
+            raise ValueError("股票总数必须大于 0")
+    except Exception as exc:
+        logger.warning("无法核对全市场总数: %s", exc)
+        expected = None
+
+    rows, seen = [], set()
+    pages = 0
+    reason = "达到页数上限"
+    # 无总数时仍有明确的请求上限，避免接口不断重复/变更时无限拉取。
+    page_limit = max_pages if max_pages is not None else ((expected + 99) // 100 if expected else 200)
+    for page in range(1, page_limit + 1):
+        data = None
+        for attempt in range(2):
+            if page > 1 or attempt:
+                time.sleep(1)
+            try:
+                resp = requests.get(base + "getHQNodeData", params={
+                    "node": "hs_a", "sort": "symbol", "asc": 1, "num": 100, "page": page,
+                }, timeout=15)
+                resp.raise_for_status()
+                data = resp.json()
+                if not isinstance(data, list) or any(
+                    not isinstance(row, dict) or "code" not in row for row in data
+                ):
+                    raise ValueError("响应不是股票列表")
+                break
+            except Exception as exc:
+                reason = f"第 {page} 页失败: {exc}"
+                data = None
+                if getattr(getattr(exc, "response", None), "status_code", None) == 456:
+                    break
+        if data is None:
+            break
+        pages += 1
+        new_rows = []
+        try:
+            for row in data:
+                row = dict(row)
+                row["code"] = normalize_code(row["code"])
+                if row["code"] not in seen:
+                    new_rows.append(row)
+                    seen.add(row["code"])
+        except ValueError as exc:
+            reason = f"第 {page} 页代码无效: {exc}"
+            break
+        rows.extend(new_rows)
+        if expected is not None and len(rows) >= expected:
+            reason = "已核对总数"
+            break
+        if not data or not new_rows or len(data) < 100:
+            reason = "接口已无更多数据，未能核对总数"
+            break
+
+    df = pd.DataFrame(rows).rename(columns={
+        "trade": "price", "settlement": "pre_close", "pricechange": "change",
+        "changepercent": "pct_change", "mktcap": "total_mv", "nmc": "circ_mv",
+        "turnoverratio": "turnover", "per": "pe",
+    })
+    for col in ["price", "open", "high", "low", "pre_close", "change", "pct_change",
+                "turnover", "pe", "pb", "volume", "amount", "total_mv", "circ_mv"]:
+        if col in df.columns:
+            df[col] = pd.to_numeric(df[col], errors="coerce")
+    if "amount" in df.columns:
+        df["amount_yi"] = df["amount"] / 1e8  # 元 -> 亿元
+    for col in ("total_mv", "circ_mv"):
+        if col in df.columns:
+            df[col + "_yi"] = df[col] / 1e4  # 万元 -> 亿元
+    complete = expected is not None and len(df) == expected and len(df) > 0
+    df.attrs.update(complete=complete, expected_count=expected, pages=pages,
+                    incomplete_reason=None if complete else reason)
+    if not complete:
+        logger.warning("全市场数据不完整: %s/%s，%s", len(df), expected, reason)
+    return df
 
 
-def get_kline_ifzq(code: str, days: int = 60) -> pd.DataFrame:
+def require_complete_market(df: pd.DataFrame) -> None:
+    """全市场任务必须拒绝缺页数据，避免把抽样结果当成全市场结果。"""
+    if df is None or df.empty or not df.attrs.get("complete", False):
+        attrs = {} if df is None else df.attrs
+        raise RuntimeError(f"全市场数据不完整: {0 if df is None else len(df)}/"
+                           f"{attrs.get('expected_count')}；{attrs.get('incomplete_reason', '未核对总数')}")
+
+
+def get_kline_ifzq(code: str, days: int = 60, adjust: str = "qfq") -> pd.DataFrame:
     """从 ifzq gtimg 获取 K 线 (稳定)"""
     try:
         import requests
-        market = "sh" if str(code).startswith(("60", "68", "9")) else "sz"
-        url = f"http://ifzq.gtimg.cn/appstock/app/fqkline/get?param={market}{code},day,,,{days},qfq"
-        resp = requests.get(url, timeout=10, proxies={"http": None, "https": None})
+        code = normalize_code(code)
+        market = market_for_code(code)
+        url = f"https://ifzq.gtimg.cn/appstock/app/fqkline/get?param={market}{code},day,,,{days},{adjust}"
+        resp = requests.get(url, timeout=10)
         resp.raise_for_status()
         data = resp.json()
         if data.get("code") != 0:
             return pd.DataFrame()
         stock = data["data"][f"{market}{code}"]
-        rows = stock.get("qfqday") or stock.get("day") or []
+        rows = stock.get(f"{adjust}day" if adjust else "day") or stock.get("day") or []
         if not rows:
             return pd.DataFrame()
-        df = pd.DataFrame(rows, columns=["date", "open", "close", "high", "low", "volume"])
+        df = pd.DataFrame([row[:6] for row in rows], columns=["date", "open", "close", "high", "low", "volume"])
         # 转换类型
         for col in ["open", "close", "high", "low", "volume"]:
             df[col] = pd.to_numeric(df[col], errors="coerce")
         df["date"] = pd.to_datetime(df["date"])
-        return df
+        df["volume"] *= 100  # 手 -> 股
+        return df.tail(days).reset_index(drop=True)
     except Exception as e:
         raise RuntimeError(f"ifzq K线失败: {e}")
 
@@ -324,18 +365,20 @@ def get_realtime(code: str) -> Dict:
 
 
 @with_rate_limit(1.0)
-def get_realtime_all() -> pd.DataFrame:
+def get_realtime_all(max_pages: Optional[int] = None) -> pd.DataFrame:
     """全 A 股实时行情"""
-    return get_realtime_all()
+    return _get_realtime_all_sina(max_pages=max_pages)
 
 
 @with_rate_limit(1.0)
 def get_kline(code: str, days: int = 60, adjust: str = "qfq") -> pd.DataFrame:
     """K 线数据 (多源 fallback)"""
-    code = str(code).zfill(6)
+    code = normalize_code(code)
     # 优先 ifzq
     try:
-        return get_kline_ifzq(code, days)
+        df = get_kline_ifzq(code, days, adjust)
+        if not df.empty:
+            return df
     except Exception as e:
         logger.warning(f"ifzq K线失败: {e}, 尝试 akshare")
     # fallback akshare
@@ -347,7 +390,13 @@ def get_kline(code: str, days: int = 60, adjust: str = "qfq") -> pd.DataFrame:
         df = ak.stock_zh_a_hist(symbol=code, period="daily", start_date=start, end_date=end, adjust=adjust)
         if df.empty:
             return df
-        df.columns = [c.lower() for c in df.columns]
+        df = df.rename(columns={"日期": "date", "开盘": "open", "收盘": "close",
+                                "最高": "high", "最低": "low", "成交量": "volume", "成交额": "amount"})
+        for col in ("open", "close", "high", "low", "volume", "amount"):
+            if col in df.columns:
+                df[col] = pd.to_numeric(df[col], errors="coerce")
+        df["date"] = pd.to_datetime(df["date"])
+        df["volume"] *= 100  # akshare stock_zh_a_hist: 手 -> 股
         return df.tail(days).reset_index(drop=True)
     except Exception as e:
         raise RuntimeError(f"K线获取失败: {e}")
@@ -411,19 +460,18 @@ def standardize_quote(quote: Dict) -> Dict:
     """标准化行情字段, 所有数据源统一输出格式
     单位约定:
     - amount: 元
-    - total_mv: 元
-    - circ_mv: 元
+    - volume: 股 (各适配器在返回前转换)
+    - total_mv / circ_mv: 万元 (只在数据源实际提供时出现)
     """
     if not quote:
         return {}
     # 添加单位转换版本
     std = dict(quote)
-    # 已经是新结构, 确保字段一致
-    std.setdefault("amount", 0)
-    std.setdefault("total_mv", 0)
-    std.setdefault("circ_mv", 0)
-    std.setdefault("pe", None)
-    std.setdefault("turnover", 0)
+    if "amount" in std:
+        std["amount_yi"] = std["amount"] / 1e8
+    for col in ("total_mv", "circ_mv"):
+        if col in std:
+            std[col + "_yi"] = std[col] / 1e4
     return std
 
 
@@ -452,7 +500,8 @@ def main():
     p.add_argument("--code", required=True, help="股票代码")
 
     # get-realtime-all
-    subparsers.add_parser("get-realtime-all", help="全 A 股实时")
+    p = subparsers.add_parser("get-realtime-all", help="全 A 股实时")
+    p.add_argument("--max-pages", type=int, help="限页诊断；默认拉取全市场")
 
     # get-kline
     p = subparsers.add_parser("get-kline", help="K 线")
@@ -502,7 +551,8 @@ def main():
             result = get_realtime(args.code)
             print(json.dumps(result, ensure_ascii=False, indent=2, default=str))
         elif args.command == "get-realtime-all":
-            df = get_realtime_all()
+            df = get_realtime_all(max_pages=args.max_pages)
+            print(f"完整: {df.attrs['complete']}，股票: {len(df)}/{df.attrs['expected_count']}")
             if not df.empty:
                 cols = ["code", "name", "price", "pct_change", "total_mv_yi", "amount_yi"]
                 cols = [c for c in cols if c in df.columns]
@@ -541,7 +591,8 @@ def main():
             # 全市场
             try:
                 df = get_realtime_all()
-                print(f"  ✅ sina 全市场: {len(df)} 只")
+                status = "✅" if df.attrs.get("complete") else "❌"
+                print(f"  {status} sina 全市场: {len(df)}/{df.attrs.get('expected_count')} 只")
             except Exception as e:
                 print(f"  ❌ sina 全市场: {e}")
     except Exception as e:
@@ -550,4 +601,7 @@ def main():
 
 
 if __name__ == "__main__":
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     main()

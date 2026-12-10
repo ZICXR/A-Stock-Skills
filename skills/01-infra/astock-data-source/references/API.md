@@ -1,121 +1,72 @@
-# astock-data-source 详细 API
+# astock-data-source API
 
-> 📖 完整 API 文档,SKILL.md 之外的详细参考
-
-## 内部架构
-
-### 数据源优先级 (实测排序)
-
-| 优先级 | 数据源 | 域名 | 适用 | 实测可用率 |
-|--------|--------|------|------|----------|
-| 1️⃣ | ifzq gtimg (腾讯) | ifzq.gtimg.cn | 行情/K线 | 90%+ |
-| 2️⃣ | sina hq | hq.sinajs.cn | 行情/全市场列表 | 80%+ |
-| 3️⃣ | eastmoney push2his | push2his.eastmoney.com | K线 | 30% |
-| 3️⃣ | eastmoney push2 | push2.eastmoney.com | 行情 | 30% |
-| 4️⃣ | akshare | 内部聚合 | 各种数据 | 85% |
-
-### Fallback 机制
-
-- 每个数据源连续失败 **3 次** 自动跳过
-- 跳过后会**永久禁用** (重启进程恢复)
-- 失败计数器是**进程级**的,不是全局
-
-## API 详细
-
-### get_realtime(code)
-
-获取单只股票实时行情。
+从仓库根目录导入；含连字符或数字前缀的目录不能用于 Python 的 from/import 语法：
 
 ```python
-from skills.01-infra.astock-data-source.main import get_realtime
-
-q = get_realtime("601991")
-# 返回:
-# {
-#   "code": "601991",
-#   "name": "大唐发电",
-#   "price": 3.20,
-#   "pct_change": 5.26,
-#   "open": 3.10, "high": 3.25, "low": 3.08,
-#   "pre_close": 3.04,
-#   "volume": 12345678,        # 成交量 (股)
-#   "amount": 39456789.0,      # 成交额 (元)
-#   "amount_yi": 3.95,         # 成交额 (亿)
-#   "turnover": 1.23,
-#   "pe": 18.5, "pb": 0.92,
-#   "total_mv": 68900000000,   # 元
-#   "total_mv_yi": 68.9,       # 亿
-#   "circ_mv": 65000000000,
-#   "source": "ifzq_gtimg",    # 数据源标识
-# }
+from skills import load_skill
+ds = load_skill("01-infra/astock-data-source")
 ```
 
-### get_realtime_all()
+## get_realtime(code)
 
-获取全 A 股实时行情 (~5000+ 只)。
+依次尝试腾讯 ifzq（最新日 K 线）、新浪 hq、东财 push2。源失败后尝试下一源，所有源失败抛 RuntimeError。
+SOURCE_FAIL_COUNT 只记录连续失败次数，并未禁用或永久跳过源。
 
-⚠️ 走 sina Market Center, 不是 push2。
+返回字典的字段通常包括 `code/name/price/open/high/low/pre_close/volume/pct_change/source`。
+字段由实际数据源决定，可能不齐全。`volume` 为股，`amount`（若有）为元，`amount_yi` 为亿元。
+当前这些单股适配器不返回市值、PE、PB，调用方应判断字段是否存在。
+
+## get_realtime_all(max_pages=None)
+
+新浪 Market Center 的 hs_a 节点。默认先查股票总数，再按 symbol 升序每页取 100 条并按六位 code 去重。
+`max_pages` 为正整数时限制页数，用于诊断；None 表示获取全部。
+页间间隔 1 秒；单页最多尝试两次；HTTP 456 或连续失败停止并返回已拿到的数据。
+重复页、提前空页及无法读取总数均不会被声明为完整数据。
+
+| 字段 | 含义 / 单位 |
+| --- | --- |
+| code / symbol / name | 六位代码 / 带交易所前缀代码 / 名称 |
+| price / open / high / low / pre_close / change | 元 |
+| pct_change / turnover | 百分数 |
+| pe / pb | per 映射的市盈率 / 市净率 |
+| volume / amount | 股 / 元 |
+| total_mv / circ_mv | 万元（保留新浪原生单位） |
+| total_mv_yi / circ_mv_yi | 亿元，原值除以 1e4 |
+| amount_yi | 亿元，amount 除以 1e8 |
+
+数据源不提供 ROE、PS、volume_ratio。
 
 ```python
-all_stocks = get_realtime_all()
-# 返回 DataFrame, ~5028 行
+stocks = ds.get_realtime_all()
+ds.require_complete_market(stocks)
+print(stocks.attrs)
+# complete: 是否与总数相符；expected_count: 总数（不可知时为 None）
+# pages: 成功返回的页数；incomplete_reason: 不完整原因
 ```
 
-### get_kline(code, days=60, adjust="qfq")
+`screener` 和 `daily_update.py` 均拒绝不完整数据；screener 只缓存完整行情 300 秒。
+**筛选器的 total_mv/circ_mv 条件为亿元，与本数据源的万元字段不同。**
+实时市场会发生变动，分页总数核对并不表示各页是同一时刻的原子快照。
 
-获取 K 线数据。
+## get_kline(code, days=60, adjust="qfq")
 
-```python
-from skills.01-infra.astock-data-source.main import get_kline
+腾讯优先，异常或空结果时尝试 akshare stock_zh_a_hist。
+返回 `date/open/close/high/low/volume`，akshare 还可能带 `amount` 等字段。
+日期为 datetime，价格为数值，volume 统一从手转换为股，amount 为元。
+adjust 支持腾讯/akshare 提供的 qfq、hfq 或空字符串（不复权）。
 
-df = get_kline("601991", days=60)
-# 返回 DataFrame, columns:
-# date, open, close, high, low, volume, amount
-```
+## 其他接口
 
-### get_index_realtime()
+- `get_index_realtime()`：主要指数，akshare 原生 DataFrame。
+- `get_index_kline(symbol, days=60)`：指数日 K 线。
+- `get_stock_info(code)`：股票基本信息字典，akshare 原生字段。
+- `get_news(code)`：新闻 DataFrame，akshare 原生字段。
 
-主要指数实时行情。
+这些兼容接口的字段沿用 akshare；失败返回空结果。
+`standardize_quote` 被单股 fallback 入口调用，仅补充已有金额/市值的亿元版本，不伪造缺失数据。
 
-### get_stock_info(code)
+## 网络与健康检查
 
-股票基本信息 (名称/行业/上市日期等)。
-
-### get_news(code)
-
-个股新闻 (走 akshare, 限速较严)。
-
-## 失败处理
-
-### 健康检查
-
-```bash
-python main.py healthcheck
-```
-
-输出每个数据源是否可用。
-
-### 手动重置失败计数
-
-```python
-from skills.01-infra.astock-data-source.main import SOURCE_FAIL_COUNT
-SOURCE_FAIL_COUNT.clear()
-```
-
-### 强制使用某数据源
-
-```python
-import skills.01-infra.astock-data-source.main as ds
-# 临时禁用某源
-ds.SOURCE_RELIABILITY["eastmoney_push2"] = 0
-```
-
-## 常见错误
-
-| 错误 | 原因 | 解决 |
-|------|------|------|
-| `ProxyError: 7890` | 代理挡外网 | 关闭代理或换源 |
-| `Max retries exceeded` | 东财被风控 | 等待自动切换 |
-| `所有数据源失败` | 全封 | 跑 healthcheck 检查 |
-| `UnicodeEncodeError` | Windows GBK | 已自动修复 |
-| `RemoteDisconnected` | 服务端断连 | 重试 3 次后切源 |
+导入不修改 requests.get/post；默认校验证书并遵循环境代理、调用方参数。
+新浪单股请求附 Referer。代码通过 market_for_code 集中路由，北交所含 920xxx。
+运行 `python main.py healthcheck` 查看各源状态；全市场仅在 complete=True 时显示成功，并显示实际数/预期数。
